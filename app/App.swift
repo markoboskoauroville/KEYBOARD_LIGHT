@@ -6,7 +6,7 @@
 // Local control: http://127.0.0.1:8886 (also `kbdctl status|up|down|set N|max|off|quit`). Log ~/.kbdd/log.txt, 1 MB rotation.
 import AppKit
 
-let VERSION = 1
+let VERSION = 2
 let APP_NAME = "Keyboard Light Service (Mantra)"
 
 // MARK: log
@@ -68,38 +68,25 @@ enum Backlight {
 }
 
 // MARK: the key tap: system-defined media keys, subtype 8, brightness up = 2, down = 3
-final class KeyTap {
-    static var tap: CFMachPort?
-    static var steals = 0
-    static func install() -> Bool {
-        if tap != nil { return true }
-        guard AXIsProcessTrusted() else { return false }
-        let mask = CGEventMask(1 << 14) // NX_SYSDEFINED
-        let cb: CGEventTapCallBack = { _, type, event, _ in
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let t = KeyTap.tap { CGEvent.tapEnable(tap: t, enable: true) }
-                Log.w("tap re-enabled")
-                return Unmanaged.passUnretained(event)
-            }
-            guard let ns = NSEvent(cgEvent: event), ns.subtype.rawValue == 8 else { return Unmanaged.passUnretained(event) }
-            let code = (ns.data1 & 0xFFFF0000) >> 16
-            let state = (ns.data1 & 0xFF00) >> 8     // 0xA down, 0xB up
-            guard code == 2 || code == 3 else { return Unmanaged.passUnretained(event) }
-            if state == 0xA {
+// v2 (15.12.2026): its own thread (TapGuard.swift); the callback only says whether the key is ours, the light and the pips
+// follow on the main thread. v1 changed the light inside the callback on the main thread, and every media key waited for it.
+enum KeyTap {
+    static var steals = 0            // main thread
+    static let guarded = TapGuard("keyboard light", types: [], extra: CGEventMask(1) << 14, log: { Log.w($0) }) { _, event in
+        guard let ns = NSEvent(cgEvent: event), ns.subtype.rawValue == 8 else { return false }
+        let code = (ns.data1 & 0xFFFF0000) >> 16
+        let state = (ns.data1 & 0xFF00) >> 8     // 0xA down, 0xB up
+        guard code == 2 || code == 3 else { return false }
+        if state == 0xA {
+            DispatchQueue.main.async {
                 let now = Backlight.step(code == 2 ? 1 : -1)
-                KeyTap.steals += 1
+                steals += 1
                 if let n = now { HUD.show(Int((n * 16).rounded())) }
             }
-            return nil // swallow down and up: the screen does not change
         }
-        guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: cb, userInfo: nil) else { return false }
-        tap = t
-        let src = CFMachPortCreateRunLoopSource(nil, t, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
-        CGEvent.tapEnable(tap: t, enable: true)
-        Log.w("tap installed")
-        return true
+        return true // swallow down and up: the screen does not change
     }
+    static func install() -> Bool { AXIsProcessTrusted() && guarded.start() }
 }
 
 // MARK: a small HUD (a dark pill with 16 pips), only while a key is pressed
@@ -139,7 +126,7 @@ enum API {
         let lvl = Backlight.level16()
         let l = Backlight.get()
         let up = Int(Date().timeIntervalSince(started))
-        return "{\"app\":\"\(APP_NAME)\",\"version\":\(VERSION),\"level\":\(lvl ?? -1),\"brightness\":\(l.map { String(format: "%.4f", $0) } ?? "null"),\"steps\":16,\"tap\":\(KeyTap.tap != nil),\"accessibility\":\(AXIsProcessTrusted()),\"presses\":\(KeyTap.steals),\"uptime\":\(up),\"port\":\(port)}"
+        return "{\"app\":\"\(APP_NAME)\",\"version\":\(VERSION),\"level\":\(lvl ?? -1),\"brightness\":\(l.map { String(format: "%.4f", $0) } ?? "null"),\"steps\":16,\"tap\":\(KeyTap.guarded.running),\"accessibility\":\(AXIsProcessTrusted()),\"presses\":\(KeyTap.steals),\"uptime\":\(up),\"port\":\(port)}"
     }
     static func handle(_ path: String) -> (Int, String) {
         let p = path.split(separator: "?").first.map(String.init) ?? path
@@ -204,7 +191,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     }
     var sigs: [DispatchSourceSignal] = []
     func applicationWillTerminate(_ n: Notification) {
-        if let t = KeyTap.tap { CGEvent.tapEnable(tap: t, enable: false) }
+        KeyTap.guarded.stop()
         Log.w("stopped")
         Log.q.sync {}
     }
